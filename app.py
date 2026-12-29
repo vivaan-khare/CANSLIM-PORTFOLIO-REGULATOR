@@ -25,7 +25,9 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+import markets_extras as mx
 import research_extras as rx
+import terminal_extras as tx
 from plotly.subplots import make_subplots
 
 HERE = Path(__file__).parent
@@ -491,6 +493,7 @@ def portfolio_tab(M, table):
 def main():
     st.set_page_config(page_title="Nifty 500 Research Dashboard", page_icon="📈", layout="wide")
     rx.setup()
+    tx.setup()
     try:
         M = load_modules()
     except Exception as ex:
@@ -501,7 +504,8 @@ def main():
     ss.setdefault("fund", {})
     ss.setdefault("extra", {})
 
-    rx.hero()
+    tx.hero()
+    tx.ticker_bar()
     W = pro.WEIGHT_SETS["user"]
 
     # ---------------- sidebar: data ----------------
@@ -532,9 +536,16 @@ def main():
             except (SystemExit, Exception) as ex:
                 st.error(f"Load failed: {getattr(ex, 'code', None) or ex}")
 
-    tabP, tab1, tab2, tabR = st.tabs(["Portfolios", "Screener", "Stock detail", "Research"])
+    tabP, tab1, tab2, tabR, tabT, tabM, tabG = st.tabs(
+        ["Portfolios", "Screener", "Stock detail", "Research", "Terminal (F&O)", "Markets", "Guide"])
     with tabR:
         rx.research_tab(ss.get("sel"))
+    with tabT:
+        tx.terminal_tab(ss.get("sel"))
+    with tabM:
+        mx.markets_tab()
+    with tabG:
+        tx.guide_tab()
     if "bundle" not in ss:
         with tabP:
             portfolio_tab(M, None)
