@@ -24,6 +24,8 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+
+import research_extras as rx
 from plotly.subplots import make_subplots
 
 HERE = Path(__file__).parent
@@ -204,7 +206,7 @@ def price_chart(t, e, ohlc, show_base=True):
     if show_base and best is not None:
         fig.add_vrect(x0=best.start_date, x1=df.index[-1], fillcolor="#42a5f5", opacity=0.07, line_width=0,
                       annotation_text=best.name, annotation_position="top left", row=1, col=1)
-    fig.update_layout(template="plotly_dark", height=640, xaxis_rangeslider_visible=False,
+    fig.update_layout(template="plotly_dark+cool", height=640, xaxis_rangeslider_visible=False,
                       margin=dict(l=10, r=10, t=30, b=10), legend=dict(orientation="h", y=1.04))
     fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
     return fig
@@ -218,12 +220,12 @@ def screener_charts(view, snap):
         p["size"] = p["score"] + 1
         p["stage"] = p["stage"].fillna("n/a")
         fig = px.scatter(p, x="RS", y="off_high_pct", color="stage", size="size", hover_name="symbol",
-                         hover_data=["industry", "CANSLIM", "status"], template="plotly_dark",
+                         hover_data=["industry", "CANSLIM", "status"], template="plotly_dark+cool",
                          labels={"off_high_pct": "% of 52-week high"}, title="RS vs distance from 52-week high")
         fig.update_layout(height=420, margin=dict(l=10, r=10, t=50, b=10))
         c1.plotly_chart(fig, width="stretch")
     g = snap.groupby("industry")["RS"].median().sort_values(ascending=False).head(15)[::-1]
-    fig2 = px.bar(g, x=g.values, y=g.index, orientation="h", template="plotly_dark",
+    fig2 = px.bar(g, x=g.values, y=g.index, orientation="h", template="plotly_dark+cool",
                   labels={"x": "Median RS", "y": ""}, title="Strongest industries (median RS, whole market)")
     fig2.update_layout(height=420, margin=dict(l=10, r=10, t=50, b=10))
     c2.plotly_chart(fig2, width="stretch")
@@ -469,9 +471,9 @@ def portfolio_tab(M, table):
                                     "Value": fmt("%.0f"), "Cost": fmt("%.0f"), "P&L": fmt("%+.0f"), "P&L %": fmt("%+.1f"),
                                     "Weight %": fmt("%.1f"), "RS": fmt("%.0f"), "CANSLIM": st.column_config.NumberColumn("CANSLIM /7", format="%d")})
         c1, c2 = st.columns(2)
-        f1 = px.pie(df, names="Symbol", values="Value", hole=0.45, template="plotly_dark", title="Allocation")
+        f1 = px.pie(df, names="Symbol", values="Value", hole=0.45, template="plotly_dark+cool", title="Allocation")
         f2 = px.bar(df, x="Symbol", y="P&L %", color="P&L %", color_continuous_scale="RdYlGn", color_continuous_midpoint=0,
-                    template="plotly_dark", title="P&L % by holding")
+                    template="plotly_dark+cool", title="P&L % by holding")
         for f_ in (f1, f2):
             f_.update_layout(height=360, margin=dict(l=10, r=10, t=50, b=10))
         c1.plotly_chart(f1, width="stretch")
@@ -488,6 +490,7 @@ def portfolio_tab(M, table):
 # ============================== app ==============================
 def main():
     st.set_page_config(page_title="Nifty 500 Research Dashboard", page_icon="📈", layout="wide")
+    rx.setup()
     try:
         M = load_modules()
     except Exception as ex:
@@ -498,7 +501,7 @@ def main():
     ss.setdefault("fund", {})
     ss.setdefault("extra", {})
 
-    st.title("📈 Nifty 500 Equity Research Dashboard")
+    rx.hero()
     W = pro.WEIGHT_SETS["user"]
 
     # ---------------- sidebar: data ----------------
@@ -529,7 +532,9 @@ def main():
             except (SystemExit, Exception) as ex:
                 st.error(f"Load failed: {getattr(ex, 'code', None) or ex}")
 
-    tabP, tab1, tab2 = st.tabs(["Portfolios", "Screener", "Stock detail"])
+    tabP, tab1, tab2, tabR = st.tabs(["Portfolios", "Screener", "Stock detail", "Research"])
+    with tabR:
+        rx.research_tab(ss.get("sel"))
     if "bundle" not in ss:
         with tabP:
             portfolio_tab(M, None)
@@ -549,7 +554,7 @@ def main():
             for k, t in enumerate(cand.index, 1):
                 if t not in ss["fund"]:
                     try:
-                        ss["fund"][t] = pro.fundamentals(t)
+                        ss["fund"][t] = rx.enrich_inst(pro.fundamentals(t), t)
                     except Exception:
                         ss["fund"][t] = {}
                     time.sleep(0.15)
