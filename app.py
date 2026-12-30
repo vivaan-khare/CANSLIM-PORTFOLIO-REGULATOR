@@ -25,6 +25,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+import base_strict as bs
 import markets_extras as mx
 import pulse_extras as pu
 import research_extras as rx
@@ -70,14 +71,6 @@ def get_idx500():
         return None
 
 
-@st.cache_data(show_spinner=False, ttl=3600)
-def get_ohlc(ticker):
-    try:
-        return load_modules()["bc"].load(ticker, "2y")
-    except Exception:
-        return None
-
-
 # ============================== engine (reuses your functions) ==============================
 def compute_bundle(D, M):
     """RS / trend / buy-zone / flags from canslim_pro, pool + groups from canslim_scanner_v2."""
@@ -107,20 +100,15 @@ def bc_verdict(M, best):
 
 
 def base_for(M, D, t, idx500):
-    """base_checker.analyse (pattern fit) + canslim_scanner_v2.analyze_base (pivot / breakout stage)."""
-    bc, v2 = M["bc"], M["v2"]
-    out = dict(best=None, found=[], b=None)
+    """Strict base detection (base_strict wraps base_checker): a base is reported only if it is genuinely there."""
+    out = dict(best=None, found=[], strict=None, kind=None, why=[], completed=False, gap=np.nan, vr=np.nan,
+               stage="No base", days_since_pivot=np.nan)
     try:
         df = pd.DataFrame({"Open": D["close"][t], "High": D["high"][t], "Low": D["low"][t],
                            "Close": D["close"][t], "Volume": D["volume"][t]}).dropna()
         df = df[df["Close"] > 0]
         if len(df) >= 300:
-            best, found = bc.analyse(df, idx500)
-            out.update(best=best, found=found)
-    except Exception:
-        pass
-    try:
-        out["b"] = v2.analyze_base(*v2.arrays_for(D, t))
+            out.update(bs.scan(M["bc"], df, idx500))
     except Exception:
         pass
     return out
@@ -146,13 +134,12 @@ def build_table(bundle, fund, M):
         d.update(ticker=t, CANSLIM=pro.flag_string(fl), score=sum(v is True for v in fl.values()),
                  status=pro.status_of(d, bundle["m_ok"]), has_fund=t in fund)
         e = bundle["bases"].get(t) or {}
-        best, b = e.get("best"), e.get("b")
-        verdict = bc_verdict(M, best) if best else None
-        g = lambda k, dflt=None: (b.get(k) if b and b.get(k) is not None else dflt)
-        d.update(base_pattern=(best.name if best and verdict != "None" else "No clear base") if e else None,
-                 base_verdict=verdict, base_fit=round(best.ratio * 100) if best else np.nan,
-                 stage=g("state"), kind=g("kind"), ext=g("ext", np.nan), bo_vol=g("bo_vol", np.nan),
-                 days_since_bo=g("days_since_bo", np.nan), base_pivot=g("pivot", np.nan))
+        r_ = e.get("strict")
+        d.update(base_pattern=(e.get("kind") or "No base") if e else None,
+                 base_verdict=("Valid" if r_ is not None else "None") if e else None,
+                 base_fit=100 if r_ is not None else np.nan, stage=e.get("stage") if e else None, kind=e.get("kind"),
+                 ext=e.get("gap", np.nan) if r_ is not None else np.nan, bo_vol=e.get("vr", np.nan),
+                 days_since_bo=e.get("days_since_pivot", np.nan), base_pivot=r_.pivot if r_ is not None else np.nan)
         rows.append(d)
     return pd.DataFrame(rows).set_index("ticker")
 
@@ -186,160 +173,15 @@ def apply_filters(df, M, f):
 
 # ============================== charts ==============================
 def base_overlay(fig, e, x_end):
-    b, best = e.get("b"), e.get("best")
-    for y, nm, col in (((b or {}).get("pivot"), "Pivot", "#ffffff"), ((b or {}).get("buy_zone_top"), "Buy zone top (+5%)", "#66bb6a"),
-                       ((b or {}).get("base_low"), "Base low", "#ef5350")):
-        if y is not None:
-            fig.add_hline(y=y, line_dash="dot", line_color=col, annotation_text=f"{nm} {y:,.2f}",
-                          annotation_position="top left", row=1, col=1)
-    if best is not None:
-        fig.add_vrect(x0=best.start_date, x1=x_end, fillcolor="#42a5f5", opacity=0.07, line_width=0,
-                      annotation_text=best.name, annotation_position="top left", row=1, col=1)
+    r = e.get("strict")
+    if r is None:
+        return
+    for y, nm, col in ((r.pivot, "Pivot", "#ffffff"), (r.pivot * 1.05, "Buy zone top (+5%)", "#66bb6a"), (r.base_low, "Base low", "#ef5350")):
+        fig.add_hline(y=y, line_dash="dot", line_color=col, annotation_text=f"{nm} {y:,.2f}", annotation_position="top left", row=1, col=1)
+    fig.add_vrect(x0=r.start_date, x1=x_end, fillcolor="#42a5f5", opacity=0.07, line_width=0,
+                  annotation_text=e.get("kind", ""), annotation_position="top left", row=1, col=1)
 
 
-@st.cache_data(show_spinner=False, ttl=3600)
-def get_ohlc(ticker):
-    try:
-        return load_modules()["bc"].load(ticker, "2y")
-    except Exception:
-        return None
-
-
-# ============================== engine (reuses your functions) ==============================
-def compute_bundle(D, M):
-    """RS / trend / buy-zone / flags from canslim_pro, pool + groups from canslim_scanner_v2."""
-    pro, v2 = M["pro"], M["v2"]
-    close, vol, bench = D["close"], D["volume"], D["bc"]
-    ind = pro.build_indicators(close, vol, bench)
-    snap = pro.snapshot(ind, len(close) - 1, pro.WEIGHT_SETS["user"])      # weights 0.40 / 0.35 / 0.25
-    if snap.empty:
-        raise ValueError("Fewer than 30 rankable stocks - data download was probably incomplete.")
-    uni = D["uni"].set_index("ticker")
-    snap = snap.join(uni[["symbol", "industry"]])
-    snap["symbol"] = snap["symbol"].fillna(pd.Series(snap.index.str.replace(".NS", "", regex=False), index=snap.index))
-    snap["industry"] = snap["industry"].fillna("Other")
-    pool, groups = v2.build_pool(D, v2.WEIGHT_SETS["yours"])
-    snap["RS_v2"] = pool["RS"].reindex(snap.index)
-    return dict(D=D, ind=ind, snap=snap, pool=pool, groups=groups, bases={},
-                mstat=v2.market_status(D["bc"], D["bv"]),
-                m_ok=pro.market_status(D["bc"], D["bv"])[0], asof=close.index[-1])
-
-
-def bc_verdict(M, best):
-    R = M["bc"].RULES
-    ok, tot = best.score
-    if best.ratio >= R["clear_base"] and tot - ok <= 1:
-        return "Valid"
-    return "Partial" if best.ratio >= R["partial_base"] else "None"
-
-
-def base_for(M, D, t, idx500):
-    """base_checker.analyse (pattern fit) + canslim_scanner_v2.analyze_base (pivot / breakout stage)."""
-    bc, v2 = M["bc"], M["v2"]
-    out = dict(best=None, found=[], b=None)
-    try:
-        df = pd.DataFrame({"Open": D["close"][t], "High": D["high"][t], "Low": D["low"][t],
-                           "Close": D["close"][t], "Volume": D["volume"][t]}).dropna()
-        df = df[df["Close"] > 0]
-        if len(df) >= 300:
-            best, found = bc.analyse(df, idx500)
-            out.update(best=best, found=found)
-    except Exception:
-        pass
-    try:
-        out["b"] = v2.analyze_base(*v2.arrays_for(D, t))
-    except Exception:
-        pass
-    return out
-
-
-def compute_bases(bundle, M, idx500, tickers, progress=None):
-    for n, t in enumerate(tickers, 1):
-        if t not in bundle["bases"]:
-            bundle["bases"][t] = base_for(M, bundle["D"], t, idx500)
-        if progress and n % 10 == 0:
-            progress.progress(n / len(tickers), text=f"Base detection {n}/{len(tickers)}")
-    if progress:
-        progress.empty()
-
-
-def build_table(bundle, fund, M):
-    pro = M["pro"]
-    rows = []
-    for t, r in bundle["snap"].iterrows():
-        d = r.to_dict()
-        d.update(fund.get(t, {}))
-        fl = pro.canslim_flags(d, bundle["m_ok"])
-        d.update(ticker=t, CANSLIM=pro.flag_string(fl), score=sum(v is True for v in fl.values()),
-                 status=pro.status_of(d, bundle["m_ok"]), has_fund=t in fund)
-        e = bundle["bases"].get(t) or {}
-        best, b = e.get("best"), e.get("b")
-        verdict = bc_verdict(M, best) if best else None
-        g = lambda k, dflt=None: (b.get(k) if b and b.get(k) is not None else dflt)
-        d.update(base_pattern=(best.name if best and verdict != "None" else "No clear base") if e else None,
-                 base_verdict=verdict, base_fit=round(best.ratio * 100) if best else np.nan,
-                 stage=g("state"), kind=g("kind"), ext=g("ext", np.nan), bo_vol=g("bo_vol", np.nan),
-                 days_since_bo=g("days_since_bo", np.nan), base_pivot=g("pivot", np.nan))
-        rows.append(d)
-    return pd.DataFrame(rows).set_index("ticker")
-
-
-def apply_filters(df, M, f):
-    v2 = M["v2"]
-    m = (df["score"] >= f["min_score"]) & (df["RS"] >= f["min_rs"])
-    if f["patterns"]:
-        m &= df["base_pattern"].isin(f["patterns"])
-    if f["verdicts"]:
-        m &= df["base_verdict"].isin(f["verdicts"])
-    if f["stages"]:
-        m &= df["stage"].isin(f["stages"])
-    if f["bo_vol"]:
-        m &= df["bo_vol"] >= v2.CFG["bo_vol"]
-    if f["leader"]:
-        m &= df["leader"]
-    if f["buyzone"]:
-        m &= df["buyzone"]
-    if f["industries"]:
-        m &= df["industry"].isin(f["industries"])
-    if f["text"]:
-        m &= df["symbol"].str.contains(f["text"].strip(), case=False, na=False, regex=False)
-    out = df[m]
-    if f["sort"] == "Score, then RS":
-        return out.sort_values(["score", "RS"], ascending=False)
-    if f["sort"] == "RS":
-        return out.sort_values("RS", ascending=False)
-    return out.sort_values(["base_fit", "RS"], ascending=False)
-
-
-# ============================== charts ==============================
-def price_chart(t, e, ohlc, show_base=True):
-    df = ohlc.copy()
-    for n in (50, 150, 200):
-        df[f"SMA{n}"] = df["Close"].rolling(n).mean()
-    df = df.iloc[-260:]
-    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.75, 0.25], vertical_spacing=0.03)
-    fig.add_trace(go.Candlestick(x=df.index, open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"],
-                                 name=t, increasing_line_color="#26a69a", decreasing_line_color="#ef5350"), 1, 1)
-    for n, col in ((50, "#ffb74d"), (150, "#64b5f6"), (200, "#ba68c8")):
-        fig.add_trace(go.Scatter(x=df.index, y=df[f"SMA{n}"], name=f"{n}DMA", line=dict(width=1.2, color=col)), 1, 1)
-    up = df["Close"] >= df["Open"]
-    fig.add_trace(go.Bar(x=df.index, y=df["Volume"], name="Volume", showlegend=False,
-                         marker_color=np.where(up, "#26a69a", "#ef5350")), 2, 1)
-    b, best = e.get("b"), e.get("best")
-    if show_base and b:
-        for y, nm, col in ((b.get("pivot"), "Pivot", "#ffffff"), (b.get("buy_zone_top"), "Buy zone top (+5%)", "#66bb6a"),
-                           (b.get("base_low"), "Base low", "#ef5350")):
-            if y is None:
-                continue
-            fig.add_hline(y=y, line_dash="dot", line_color=col, annotation_text=f"{nm} {y:,.2f}",
-                          annotation_position="top left", row=1, col=1)
-    if show_base and best is not None:
-        fig.add_vrect(x0=best.start_date, x1=df.index[-1], fillcolor="#42a5f5", opacity=0.07, line_width=0,
-                      annotation_text=best.name, annotation_position="top left", row=1, col=1)
-    fig.update_layout(template="plotly_dark+cool", height=640, xaxis_rangeslider_visible=False,
-                      margin=dict(l=10, r=10, t=30, b=10), legend=dict(orientation="h", y=1.04))
-    fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
-    return fig
 
 
 def screener_charts(view, snap):
@@ -388,26 +230,25 @@ def show_letters(res, M):
 
 
 def show_base_tab(e, M, price):
-    bc = M["bc"]
-    best, b = e.get("best"), e.get("b")
-    if best is None:
-        st.info("Not enough history for base_checker (needs 300+ sessions).")
+    bc, r = M["bc"], e.get("strict")
+    if not e or (e.get("best") is None and r is None):
+        st.info("Not enough history for base detection (needs 300+ sessions).")
+        return
+    if r is not None:
+        ok, tot = r.score
+        st.success(f"**{e['kind']}**: all {tot} required rules pass · stage **{e['stage']}** · close is {e['gap'] * 100:+.1f}% vs pivot "
+                   f"· base started {r.start_date.date()}")
+        st.dataframe(pd.DataFrame([{"": TICK[c.ok], "Rule": c.label + ("" if c.required else " (timing)"), "Detail": c.detail}
+                                   for c in r.checks]), hide_index=True, width="stretch")
+        R, p = bc.RULES, r.pivot
+        st.markdown(f"**Plan**: pivot {p:,.2f} · buy zone {p:,.2f}-{p * (1 + R['buy_zone']):,.2f} · stop {p * (1 - R['stop']):,.2f} "
+                    f"({R['stop']:.0%} below buy) · targets {p * (1 + R['take_profit'][0]):,.2f}-{p * (1 + R['take_profit'][1]):,.2f}")
     else:
-        ok, tot = best.score
-        st.markdown(f"**{best.name}** - {ok}/{tot} rules ({bc_verdict(M, best)}), base started {best.start_date.date()}")
-        st.dataframe(pd.DataFrame([{"": TICK[c.ok], "Rule": c.label + ("" if c.required else " (timing)"),
-                                    "Detail": c.detail} for c in best.checks]), hide_index=True, width="stretch")
-        st.caption("Other patterns tested: " + " · ".join(
-            f"{r.name} {r.score[0]}/{r.score[1]}" for r in sorted(e["found"], key=lambda r: -r.ratio) if r is not best))
-        if best.ratio >= bc.RULES["partial_base"]:
-            R, p = bc.RULES, best.pivot
-            st.markdown(f"**Plan** - pivot {p:,.2f} · buy zone {p:,.2f}-{p * (1 + R['buy_zone']):,.2f} · "
-                        f"stop {p * (1 - R['stop']):,.2f} ({R['stop']:.0%}) · targets "
-                        f"{p * (1 + R['take_profit'][0]):,.2f}-{p * (1 + R['take_profit'][1]):,.2f}")
-    if b and all(k in b for k in ("kind", "state", "weeks", "depth", "pivot", "buy_point", "ext", "bo_vol")):
-        st.markdown(f"**Scanner v2 base**: {b['kind']} · stage **{b['state']}** · {b['weeks']:.0f} wks, "
-                    f"{b['depth']:.0%} deep · pivot {b['pivot']:,.2f} · buy point {b['buy_point']:,.2f} · "
-                    f"price {b['ext'] * 100:+.1f}% vs pivot · volume {b['bo_vol']:.1f}x avg")
+        st.info("**No base.** Nothing meets every rule at the current price, so none is shown.")
+        if e.get("completed"):
+            st.warning("A pattern formed and has already broken out (extended). It is not an entry.")
+        if e.get("why"):
+            st.markdown("**Closest candidate and why it was rejected**\n" + "\n".join(f"- {w}" for w in e["why"][:8]))
 
 
 # ============================== portfolios (saved to portfolios.json) ==============================
@@ -739,7 +580,7 @@ def main():
             min_score=st.slider("Min CANSLIM score", 0, 7, 0),
             min_rs=st.slider("Min Relative Strength", 1, 99, pro.CFG["rs_min"]),
             patterns=st.multiselect("Base pattern (base_checker)", sorted(table["base_pattern"].dropna().unique())),
-            verdicts=st.multiselect("Base quality", ["Valid", "Partial", "None"]),
+            verdicts=st.multiselect("Base quality", ["Valid", "None"]),
             stages=st.multiselect("Breakout stage (scanner v2)", sorted(table["stage"].dropna().unique())),
             bo_vol=st.checkbox(f"Breakout volume ≥ {v2.CFG['bo_vol']}x average"),
             leader=st.checkbox("Pass leader gates (RS, trend template, not extended)"),

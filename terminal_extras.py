@@ -63,9 +63,9 @@ HELP = {  # label prefix -> tooltip (applied automatically to every widget with 
  "Total P&L": "Value minus invested amount, with % return.", "Today": "Change in portfolio value since yesterday's close.",
  "Min CANSLIM score": "Only show stocks passing at least this many of the 7 CANSLIM letters.",
  "Min Relative Strength": "Only show stocks with RS rank at or above this (80+ = market leaders).",
- "Base pattern": "Chart base found by base_checker: cup with handle, double bottom, flat base, high tight flag.",
- "Base quality": "Valid = rules clearly met; Partial = most met; None = no clear base.",
- "Breakout stage": "Where price is versus the base pivot: forming, near pivot, breakout, extended, failed.",
+ "Base pattern": "Shown only when a base is really there: cup with handle, double bottom, flat base or high tight flag, with every rule passing and price near the pivot. Otherwise 'No base'.",
+ "Base quality": "Valid = every required rule passed, price between 15% below the pivot and +5% above it, in a stage-2 uptrend. None = no base.",
+ "Breakout stage": "Forming (>5% below pivot), Near pivot (0-5% below), Breakout on volume or unconfirmed (0-5% above), Post-breakout, or No base.",
  "Breakout volume": "Require volume at least 1.4x average, the usual confirmation of a real breakout.",
  "Pass leader gates": "Passes RS, trend-template and not-extended gates.",
  "In buy zone": "Price within 5% above the 50-day pivot.",
@@ -597,7 +597,8 @@ def guide_tab():
 - **Double bottom**: W shape; pivot = the middle peak.
 - **Flat base**: tight sideways box (< ~15% deep) after an advance.
 - **High tight flag**: stock doubles in weeks then pauses shallowly.
-- A pattern whose pivot is already well below price is **finished**: treat the stock as post-breakout/extended, not a fresh entry.
+- **Strict mode:** a base is shown only if every required rule passes, price is between 15% below the pivot and +5% above it, no new high has printed above the base top since it formed, and the stock is in a stage-2 uptrend (above a rising 200-day average, within 15% of its 52-week high). Otherwise the screener says **No base**, and the Stock detail tab lists the closest candidate and why it was rejected.
+- A pattern whose pivot is already well below price is **finished**: it is not shown as a base.
 """)
     with st.expander("🧮 Options & futures glossary"):
         st.table(pd.DataFrame({"Term": list(TERMS), "Meaning": list(TERMS.values())}))
