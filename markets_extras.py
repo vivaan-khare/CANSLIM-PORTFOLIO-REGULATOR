@@ -8,7 +8,7 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 
-from terminal_extras import hdr, TERMS
+from terminal_extras import TERMS, chart_pro, get_ohlc, hdr
 
 TERMS.update({
  "Commodity futures": "Global benchmark futures from Yahoo (COMEX/NYMEX/ICE) in US dollars. MCX prices differ slightly (rupee, duty, taxes).",
@@ -29,8 +29,12 @@ TERMS.update({
 UA = {"User-Agent": "Mozilla/5.0"}
 
 # ============================== commodities ==============================
-COMM = {"Gold": "GC=F", "Silver": "SI=F", "Crude Oil (WTI)": "CL=F", "Brent Crude": "BZ=F", "Natural Gas": "NG=F",
-        "Copper": "HG=F", "Platinum": "PL=F", "Wheat": "ZW=F", "Corn": "ZC=F", "Cotton": "CT=F", "Sugar": "SB=F", "Coffee": "KC=F"}
+COMM = {"Gold": "GC=F", "Silver": "SI=F", "Platinum": "PL=F", "Palladium": "PA=F", "Copper": "HG=F", "Aluminium": "ALI=F",
+        "Crude Oil (WTI)": "CL=F", "Brent Crude": "BZ=F", "Natural Gas": "NG=F", "Heating Oil": "HO=F", "Gasoline (RBOB)": "RB=F",
+        "Wheat": "ZW=F", "Corn": "ZC=F", "Soybeans": "ZS=F", "Soybean Oil": "ZL=F", "Cotton": "CT=F", "Sugar": "SB=F", "Coffee": "KC=F",
+        "Cocoa": "CC=F", "Orange Juice": "OJ=F", "Live Cattle": "LE=F", "Lean Hogs": "HE=F"}
+CAT = {**{k: "Metals" for k in ("Gold", "Silver", "Platinum", "Palladium", "Copper", "Aluminium")},
+       **{k: "Energy" for k in ("Crude Oil (WTI)", "Brent Crude", "Natural Gas", "Heating Oil", "Gasoline (RBOB)")}}
 PROXIES = {"GOLDBEES (India gold ETF)": "GOLDBEES.NS", "SILVERBEES (India silver ETF)": "SILVERBEES.NS",
            "LIQUIDBEES (India liquid ETF)": "LIQUIDBEES.NS", "TLT (US 20Y+ bonds)": "TLT", "IEF (US 7-10Y bonds)": "IEF",
            "SHY (US 1-3Y bonds)": "SHY"}
@@ -65,8 +69,10 @@ def pct_cfg(cols):
 
 def commodities_view():
     hdr("Commodities", "Commodity futures")
+    cat = st.radio("Category", ["All", "Energy", "Metals", "Agriculture"], horizontal=True, key="cm_cat")
+    names = {k: v for k, v in COMM.items() if cat == "All" or CAT.get(k, "Agriculture") == cat}
     c = closes(tuple(COMM.values()) + ("INR=X",))
-    df = ret_table(c, COMM)
+    df = ret_table(c, names)
     if df.empty:
         st.warning("No commodity data returned.")
         return
@@ -74,32 +80,26 @@ def commodities_view():
     st.dataframe(df.drop(columns="ticker"), hide_index=True, width="stretch", column_config=pct_cfg(cols))
     if "INR=X" in c and "GC=F" in c and "SI=F" in c:
         fx = c["INR=X"].dropna().iloc[-1]
-        g = c["GC=F"].dropna().iloc[-1] / 31.1035 * 10 * fx
-        s = c["SI=F"].dropna().iloc[-1] / 31.1035 * 1000 * fx
         k = st.columns(3)
         k[0].metric("USD/INR", f"{fx:.2f}")
-        k[1].metric("Gold ≈ ₹ per 10 g", f"{g:,.0f}", help="International price × USD/INR. Excludes import duty and 3% GST, so Indian retail prices are higher.")
-        k[2].metric("Silver ≈ ₹ per kg", f"{s:,.0f}", help="International price × USD/INR. Excludes import duty and GST.")
-    a, b = st.columns(2)
-    pick = a.selectbox("Chart", list(COMM), key="cm_pick")
-    s = c[COMM[pick]].dropna()
-    f = go.Figure([go.Scatter(x=s.index, y=s, name=pick, line_color="#26a69a"),
-                   go.Scatter(x=s.index, y=s.rolling(50).mean(), name="50DMA", line=dict(width=1, color="#ffb74d")),
-                   go.Scatter(x=s.index, y=s.rolling(200).mean(), name="200DMA", line=dict(width=1, color="#ba68c8"))])
-    f.update_layout(template="plotly_dark+cool", height=340, title=f"{pick} (USD)", margin=dict(l=10, r=10, t=50, b=10))
-    a.plotly_chart(f, width="stretch")
-    sel = b.multiselect("Compare (rebased to 100)", list(COMM), default=["Gold", "Silver", "Crude Oil (WTI)"], key="cm_cmp")
+        k[1].metric("Gold ≈ ₹ per 10 g", f"{c['GC=F'].dropna().iloc[-1] / 31.1035 * 10 * fx:,.0f}",
+                    help="International price × USD/INR. Excludes import duty and 3% GST, so Indian retail prices are higher.")
+        k[2].metric("Silver ≈ ₹ per kg", f"{c['SI=F'].dropna().iloc[-1] / 31.1035 * 1000 * fx:,.0f}",
+                    help="International price × USD/INR. Excludes import duty and GST.")
+    pick = st.selectbox("Chart", list(names), key="cm_pick")
+    chart_pro(get_ohlc(COMM[pick]), f"{pick} (USD)", key=f"cm_chart_{pick}")
+    sel = st.multiselect("Compare (rebased to 100)", list(COMM), default=["Gold", "Silver", "Crude Oil (WTI)"], key="cm_cmp")
     if sel:
         n = pd.DataFrame({k: c[COMM[k]].dropna() for k in sel}).dropna()
         n = n / n.iloc[0] * 100
         g = px.line(n, template="plotly_dark+cool")
         g.update_layout(height=340, title="Relative performance (2Y)", margin=dict(l=10, r=10, t=50, b=10), legend_title="")
-        b.plotly_chart(g, width="stretch")
+        st.plotly_chart(g, width="stretch")
     st.markdown("**India-listed proxies & bond ETFs**")
     p = ret_table(closes(tuple(PROXIES.values())), PROXIES)
     if not p.empty:
         st.dataframe(p.drop(columns="ticker"), hide_index=True, width="stretch", column_config=pct_cfg(cols))
-    st.caption("Source: Yahoo Finance (benchmark futures, USD). Gold/silver ₹ figures are indicative.")
+    st.caption("Source: Yahoo Finance (benchmark futures, USD). MCX prices differ (rupee, duty, taxes). Gold/silver ₹ figures are indicative.")
 
 
 # ============================== mutual funds (mfapi.in) ==============================
@@ -235,7 +235,7 @@ def bond_calc(face, cpn, ytm, years, freq):
     return price, mac, mac / (1 + y), conv
 
 
-def bonds_view():
+def yields_view():
     hdr("Bonds & yields", "Yield curve", "YTM")
     try:
         ser = {n: fred(s) for n, s in {"3M": "DGS3MO", "2Y": "DGS2", "5Y": "DGS5", "10Y": "DGS10", "30Y": "DGS30"}.items()}
@@ -283,6 +283,108 @@ def bonds_view():
     up, dn = bond_calc(face, cpn, ytm + 1, yrs, fq)[0], bond_calc(face, cpn, max(ytm - 1, 0.01), yrs, fq)[0]
     st.caption(f"Yield +1% → price {up:,.2f} ({(up / price - 1) * 100:+.1f}%) · Yield -1% → price {dn:,.2f} ({(dn / price - 1) * 100:+.1f}%). "
                "Falling yields help more than rising yields hurt: that asymmetry is convexity.")
+
+
+CATALOG = pd.DataFrame([
+ ("Treasury Bills (91/182/364-day)", "Govt of India", "RBI Retail Direct, banks, primary dealers", "Discount instruments, no coupon; gain taxed as interest",
+  "Sovereign", "High", "RBI auction results; CCIL"),
+ ("Dated G-Secs (5-40 yr)", "Govt of India", "RBI Retail Direct, NSE/BSE (secondary)", "Coupon taxed at slab; capital gains per holding period",
+  "Sovereign", "High (benchmarks) / Medium", "NSE bond board; CCIL; RBI"),
+ ("State Development Loans (SDLs)", "State governments", "RBI Retail Direct, NSE/BSE", "Coupon taxed at slab", "Quasi-sovereign", "Medium", "RBI auctions; NSE bond board"),
+ ("Sovereign Gold Bonds (secondary market)", "Govt of India", "NSE/BSE secondary market (check if new tranches are open)",
+  "Interest taxable; maturity capital gains exempt for original holders", "Sovereign + gold price", "Low-Medium", "NSE listed prices"),
+ ("RBI Floating Rate Savings Bonds", "RBI / Govt", "Designated banks (offline, check availability)", "Interest taxable; rate resets periodically", "Sovereign", "None (locked)", "RBI notifications"),
+ ("PSU bonds (REC, PFC, IRFC, NHAI, HUDCO...)", "Public sector companies", "NSE/BSE secondary, SEBI-registered bond platforms", "Interest taxed at slab",
+  "AAA-type, quasi-sovereign", "Medium-Low", "NSE bond board; rating agency reports"),
+ ("Tax-free PSU bonds (older issues)", "PSUs", "NSE/BSE secondary only", "Interest exempt from income tax", "AAA-type", "Low", "NSE bond board"),
+ ("Corporate bonds / NCDs", "Companies", "NSE/BSE, bond platforms, public issues", "Interest taxed at slab", "Varies, read the rating", "Low-Medium", "Rating agencies; exchange filings"),
+ ("Bond & gilt ETFs (Bharat Bond, G-Sec ETFs, LiquidBees)", "Fund houses", "Any broker (NSE)", "Taxed per fund-tax rules in force; verify", "Depends on portfolio", "High", "Yahoo / NSE prices"),
+ ("Debt mutual funds (liquid, gilt, target-maturity)", "AMCs", "Fund apps, broker, direct plans", "Taxed per fund-tax rules in force; verify", "Depends on portfolio", "High (T+1/T+2)", "mfapi.in NAV (Funds tab)"),
+ ("Small savings (PPF, NSC, KVP, SCSS, SSY, post office deposits)", "Govt of India", "Post office / banks", "Varies by scheme (PPF interest exempt)", "Sovereign", "Locked / penalties", "Rates reset quarterly: indiapost.gov.in, nsiindia.gov.in"),
+ ("Bank & corporate fixed deposits", "Banks / NBFCs", "Bank / NBFC", "Interest taxed at slab", "Bank: DICGC cover up to ₹5 lakh; NBFC: read rating", "Low (premature penalty)", "Bank websites"),
+], columns=["Instrument", "Issuer", "Where to buy", "Tax on returns (verify current rules)", "Credit risk", "Liquidity", "Public data source"])
+DEBT_ETFS = {"LiquidBees": "LIQUIDBEES.NS", "Bharat Bond Apr-2030": "EBBETF0430.NS", "Bharat Bond Apr-2031": "EBBETF0431.NS",
+             "Bharat Bond Apr-2032": "EBBETF0432.NS", "Bharat Bond Apr-2033": "EBBETF0433.NS", "LIC MF G-Sec ETF": "LICNETFGSC.NS",
+             "US 20Y+ Treasuries (TLT)": "TLT", "US 7-10Y Treasuries (IEF)": "IEF", "US 1-3Y Treasuries (SHY)": "SHY"}
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def nse_bonds(kind):
+    s = requests.Session()
+    s.headers.update({"User-Agent": UA["User-Agent"], "Accept": "application/json, text/plain, */*", "Referer": "https://www.nseindia.com/"})
+    s.get("https://www.nseindia.com", timeout=15)
+    r = s.get("https://www.nseindia.com/api/liveBonds-traded-on-cm", params={"type": kind}, timeout=20)
+    r.raise_for_status()
+    return pd.DataFrame(r.json().get("data", []))
+
+
+def buyable_view():
+    hdr("What you can buy (India)", "YTM")
+    st.dataframe(CATALOG, hide_index=True, width="stretch", height=480)
+    st.caption("Descriptive reference only: rates, minimum tickets and tax rules change, so confirm on the issuer / RBI Retail Direct / your broker "
+               "before investing. No yields are quoted here on purpose; use the live sources below.")
+    st.markdown("**Live prices of listed debt ETFs** (Yahoo)")
+    c = closes(tuple(DEBT_ETFS.values()))
+    t = ret_table(c, DEBT_ETFS)
+    if not t.empty:
+        st.dataframe(t.drop(columns="ticker"), hide_index=True, width="stretch",
+                     column_config=pct_cfg(["1D %", "1W %", "1M %", "3M %", "6M %", "1Y %"]))
+    miss = [k for k, v in DEBT_ETFS.items() if v not in c or c[v].dropna().size < 30]
+    if miss:
+        st.caption("No Yahoo data for: " + ", ".join(miss) + " (ticker may differ; check on NSE).")
+    pick = st.selectbox("Chart an ETF", [k for k in DEBT_ETFS if k not in miss] or list(DEBT_ETFS), key="de_pick")
+    chart_pro(get_ohlc(DEBT_ETFS[pick]), pick, key=f"de_{pick}")
+
+
+def board_view():
+    hdr("NSE bond board (best effort)", "YTM")
+    st.link_button("Open NSE bonds page", "https://www.nseindia.com/market-data/bonds-traded-in-capital-market")
+    kind = st.selectbox("Segment", ["gsec", "sdl", "tbill", "corpbond"], key="nb_kind",
+                        help="Segment codes are best-guess; if one errors, use the NSE page link.")
+    try:
+        df = nse_bonds(kind)
+        if df.empty:
+            st.info("NSE returned no rows for this segment right now.")
+        else:
+            st.dataframe(df, hide_index=True, width="stretch")
+    except Exception as e:
+        st.warning(f"NSE did not return data ({type(e).__name__}). NSE blocks many cloud servers; this usually works only when the app "
+                   "runs on your own PC. Use the NSE page link instead.")
+
+
+def tbill_view():
+    hdr("T-bill & tax tools", "YTM")
+    a, b, c = st.columns(3)
+    y = a.number_input("T-bill cut-off yield % p.a.", 0.1, 20.0, 6.5, 0.05, key="tb_y")
+    d = b.selectbox("Tenor (days)", [91, 182, 364], index=2, key="tb_d")
+    amt = c.number_input("Maturity value you want (₹)", 10000, 10 ** 8, 100000, 10000, key="tb_amt")
+    price = 100 / (1 + y / 100 * d / 365)
+    cost = amt * price / 100
+    k = st.columns(4)
+    k[0].metric("Price per ₹100", f"{price:.4f}")
+    k[1].metric("You pay today", f"₹{cost:,.0f}")
+    k[2].metric("Profit at maturity", f"₹{amt - cost:,.0f}")
+    k[3].metric("Effective annual return", f"{((100 / price) ** (365 / d) - 1) * 100:.2f}%")
+    st.markdown("**Tax-equivalent yield**")
+    a, b = st.columns(2)
+    slab = a.slider("Your tax slab %", 0, 40, 30, key="tx_slab")
+    fy = b.number_input("Tax-free bond yield %", 0.0, 15.0, 5.5, 0.1, key="tx_free")
+    st.metric("A tax-free bond at that yield equals a taxable yield of", f"{fy / (1 - slab / 100):.2f}%",
+              help="Compare with taxable bonds, FDs and G-Secs, whose interest is taxed at your slab.")
+    st.metric("Post-tax return of the T-bill / G-Sec at the yield above", f"{y * (1 - slab / 100):.2f}%")
+    st.caption("T-bill price uses simple bond-equivalent yield: price = 100 / (1 + yield × days / 365). Ignores surcharge/cess and any taxation changes.")
+
+
+def bonds_view():
+    a, b, c, d = st.tabs(["Yields & calculator", "What you can buy", "NSE bond board", "T-bill & tax tools"])
+    with a:
+        yields_view()
+    with b:
+        buyable_view()
+    with c:
+        board_view()
+    with d:
+        tbill_view()
 
 
 def markets_tab():

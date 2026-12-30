@@ -15,7 +15,7 @@ import ssl
 import sys
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -26,6 +26,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 import markets_extras as mx
+import pulse_extras as pu
 import research_extras as rx
 import terminal_extras as tx
 from plotly.subplots import make_subplots
@@ -67,6 +68,133 @@ def get_idx500():
         return load_modules()["bc"].load(load_modules()["bc"].INDEX_TICKER)   # Nifty 500, as base_checker does
     except Exception:
         return None
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def get_ohlc(ticker):
+    try:
+        return load_modules()["bc"].load(ticker, "2y")
+    except Exception:
+        return None
+
+
+# ============================== engine (reuses your functions) ==============================
+def compute_bundle(D, M):
+    """RS / trend / buy-zone / flags from canslim_pro, pool + groups from canslim_scanner_v2."""
+    pro, v2 = M["pro"], M["v2"]
+    close, vol, bench = D["close"], D["volume"], D["bc"]
+    ind = pro.build_indicators(close, vol, bench)
+    snap = pro.snapshot(ind, len(close) - 1, pro.WEIGHT_SETS["user"])      # weights 0.40 / 0.35 / 0.25
+    if snap.empty:
+        raise ValueError("Fewer than 30 rankable stocks - data download was probably incomplete.")
+    uni = D["uni"].set_index("ticker")
+    snap = snap.join(uni[["symbol", "industry"]])
+    snap["symbol"] = snap["symbol"].fillna(pd.Series(snap.index.str.replace(".NS", "", regex=False), index=snap.index))
+    snap["industry"] = snap["industry"].fillna("Other")
+    pool, groups = v2.build_pool(D, v2.WEIGHT_SETS["yours"])
+    snap["RS_v2"] = pool["RS"].reindex(snap.index)
+    return dict(D=D, ind=ind, snap=snap, pool=pool, groups=groups, bases={},
+                mstat=v2.market_status(D["bc"], D["bv"]),
+                m_ok=pro.market_status(D["bc"], D["bv"])[0], asof=close.index[-1])
+
+
+def bc_verdict(M, best):
+    R = M["bc"].RULES
+    ok, tot = best.score
+    if best.ratio >= R["clear_base"] and tot - ok <= 1:
+        return "Valid"
+    return "Partial" if best.ratio >= R["partial_base"] else "None"
+
+
+def base_for(M, D, t, idx500):
+    """base_checker.analyse (pattern fit) + canslim_scanner_v2.analyze_base (pivot / breakout stage)."""
+    bc, v2 = M["bc"], M["v2"]
+    out = dict(best=None, found=[], b=None)
+    try:
+        df = pd.DataFrame({"Open": D["close"][t], "High": D["high"][t], "Low": D["low"][t],
+                           "Close": D["close"][t], "Volume": D["volume"][t]}).dropna()
+        df = df[df["Close"] > 0]
+        if len(df) >= 300:
+            best, found = bc.analyse(df, idx500)
+            out.update(best=best, found=found)
+    except Exception:
+        pass
+    try:
+        out["b"] = v2.analyze_base(*v2.arrays_for(D, t))
+    except Exception:
+        pass
+    return out
+
+
+def compute_bases(bundle, M, idx500, tickers, progress=None):
+    for n, t in enumerate(tickers, 1):
+        if t not in bundle["bases"]:
+            bundle["bases"][t] = base_for(M, bundle["D"], t, idx500)
+        if progress and n % 10 == 0:
+            progress.progress(n / len(tickers), text=f"Base detection {n}/{len(tickers)}")
+    if progress:
+        progress.empty()
+
+
+def build_table(bundle, fund, M):
+    pro = M["pro"]
+    rows = []
+    for t, r in bundle["snap"].iterrows():
+        d = r.to_dict()
+        d.update(fund.get(t, {}))
+        fl = pro.canslim_flags(d, bundle["m_ok"])
+        d.update(ticker=t, CANSLIM=pro.flag_string(fl), score=sum(v is True for v in fl.values()),
+                 status=pro.status_of(d, bundle["m_ok"]), has_fund=t in fund)
+        e = bundle["bases"].get(t) or {}
+        best, b = e.get("best"), e.get("b")
+        verdict = bc_verdict(M, best) if best else None
+        g = lambda k, dflt=None: (b.get(k) if b and b.get(k) is not None else dflt)
+        d.update(base_pattern=(best.name if best and verdict != "None" else "No clear base") if e else None,
+                 base_verdict=verdict, base_fit=round(best.ratio * 100) if best else np.nan,
+                 stage=g("state"), kind=g("kind"), ext=g("ext", np.nan), bo_vol=g("bo_vol", np.nan),
+                 days_since_bo=g("days_since_bo", np.nan), base_pivot=g("pivot", np.nan))
+        rows.append(d)
+    return pd.DataFrame(rows).set_index("ticker")
+
+
+def apply_filters(df, M, f):
+    v2 = M["v2"]
+    m = (df["score"] >= f["min_score"]) & (df["RS"] >= f["min_rs"])
+    if f["patterns"]:
+        m &= df["base_pattern"].isin(f["patterns"])
+    if f["verdicts"]:
+        m &= df["base_verdict"].isin(f["verdicts"])
+    if f["stages"]:
+        m &= df["stage"].isin(f["stages"])
+    if f["bo_vol"]:
+        m &= df["bo_vol"] >= v2.CFG["bo_vol"]
+    if f["leader"]:
+        m &= df["leader"]
+    if f["buyzone"]:
+        m &= df["buyzone"]
+    if f["industries"]:
+        m &= df["industry"].isin(f["industries"])
+    if f["text"]:
+        m &= df["symbol"].str.contains(f["text"].strip(), case=False, na=False, regex=False)
+    out = df[m]
+    if f["sort"] == "Score, then RS":
+        return out.sort_values(["score", "RS"], ascending=False)
+    if f["sort"] == "RS":
+        return out.sort_values("RS", ascending=False)
+    return out.sort_values(["base_fit", "RS"], ascending=False)
+
+
+# ============================== charts ==============================
+def base_overlay(fig, e, x_end):
+    b, best = e.get("b"), e.get("best")
+    for y, nm, col in (((b or {}).get("pivot"), "Pivot", "#ffffff"), ((b or {}).get("buy_zone_top"), "Buy zone top (+5%)", "#66bb6a"),
+                       ((b or {}).get("base_low"), "Base low", "#ef5350")):
+        if y is not None:
+            fig.add_hline(y=y, line_dash="dot", line_color=col, annotation_text=f"{nm} {y:,.2f}",
+                          annotation_position="top left", row=1, col=1)
+    if best is not None:
+        fig.add_vrect(x0=best.start_date, x1=x_end, fillcolor="#42a5f5", opacity=0.07, line_width=0,
+                      annotation_text=best.name, annotation_position="top left", row=1, col=1)
 
 
 @st.cache_data(show_spinner=False, ttl=3600)
@@ -487,6 +615,38 @@ def portfolio_tab(M, table):
         c4.caption(f"Updated {datetime.now():%H:%M:%S} · Yahoo prices, about 15 min delayed in market hours")
 
     live()
+    syms = [h["symbol"] for h in p["holdings"] if h.get("symbol")]
+    if syms:
+        st.markdown("**Chart a holding**")
+        sym = st.selectbox("Holding", syms, key=f"pf_chart_sym_{name}")
+        tx.chart_pro(tx.get_ohlc(to_ticker(sym)), str(sym).upper(), key=f"pfc_{name}")
+
+
+# ============================== automatic daily data load ==============================
+def day_key():
+    """Date of the last completed NSE session (IST, data final ~16:15), so the cache rolls over once per trading day."""
+    ist = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+    d = ist.date()
+    if ist.hour * 60 + ist.minute < 16 * 60 + 15:
+        d -= timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d.isoformat()
+
+
+@st.cache_resource(ttl=24 * 3600, show_spinner=False)
+def auto_bundle(key, path=""):
+    """Pure compute (no st.* calls) so a rerun mid-load cannot interrupt it. Cached across all visitors."""
+    M = load_modules()
+    pro, v2 = M["pro"], M["v2"]
+    p = path or (str(HERE / "ind_nifty500list.csv") if (HERE / "ind_nifty500list.csv").exists() else "")
+    if p:
+        v2.load_universe = lambda: pro.load_universe(p)
+    getattr(v2, "_CACHE", {}).clear()                     # force a fresh download for the new session day
+    D = v2.get_data(years=2)
+    b = compute_bundle(D, M)
+    compute_bases(b, M, get_idx500(), list(b["snap"].index))
+    return b
 
 
 # ============================== app ==============================
@@ -512,50 +672,50 @@ def main():
     with st.sidebar:
         st.header("Data")
         st.caption(f"RS weights: 3M {W['3M']:.0%} · 6M {W['6M']:.0%} · 12M {W['12M']:.0%}")
+        status = st.empty()
         up = st.file_uploader("Nifty 500 CSV (only if auto-download fails)", type="csv")
-        if st.button("Load / refresh Nifty 500 data", type="primary", width="stretch"):
-            path = None
-            if up is not None:
-                path = Path(tempfile.gettempdir()) / "nifty500_upload.csv"
-                path.write_bytes(up.getvalue())
-            elif (HERE / "ind_nifty500list.csv").exists():
-                path = HERE / "ind_nifty500list.csv"
-            if path:
-                v2.load_universe = lambda p=path: pro.load_universe(str(p))
-            try:
-                with st.status("Downloading ~500 stocks from Yahoo (a few minutes the first time)...") as s:
-                    D = v2.get_data(years=2)
-                    s.update(label="Computing RS, trend and CANSLIM gates...")
-                    bundle = compute_bundle(D, M)
-                    idx = get_idx500()
-                    prog = st.progress(0.0, text="Base detection")
-                    compute_bases(bundle, M, idx, list(bundle["snap"].index), prog)
-                    s.update(label="Done", state="complete")
-                ss["bundle"] = bundle
-                ss["extra"] = {}
-            except (SystemExit, Exception) as ex:
-                st.error(f"Load failed: {getattr(ex, 'code', None) or ex}")
+        if st.button("Force refresh now", width="stretch"):
+            auto_bundle.clear()
+            ss.pop("bundle", None)
+            st.rerun()
+    key = day_key()
+    B = ss.get("bundle") if ss.get("bundle_key") == key else None
+    table = build_table(B, ss["fund"], M) if B else None
 
-    tabP, tab1, tab2, tabR, tabT, tabM, tabG = st.tabs(
-        ["Portfolios", "Screener", "Stock detail", "Research", "Terminal (F&O)", "Markets", "Guide"])
+    tabH, tabP, tab1, tab2, tabR, tabI, tabT, tabM, tabG = st.tabs(
+        ["Home", "Portfolios", "Screener", "Stock detail", "Research", "Industry & peers", "Terminal (F&O)", "Markets", "Guide"])
+    with tabH:
+        pu.home_tab(B)
+    with tabP:
+        portfolio_tab(M, table)
     with tabR:
         rx.research_tab(ss.get("sel"))
+    with tabI:
+        pu.industry_tab(table)
     with tabT:
         tx.terminal_tab(ss.get("sel"))
     with tabM:
         mx.markets_tab()
     with tabG:
         tx.guide_tab()
-    if "bundle" not in ss:
-        with tabP:
-            portfolio_tab(M, None)
-        with tab1:
-            st.info("Click **Load / refresh Nifty 500 data** in the sidebar to start.")
-        st.stop()
-    B = ss["bundle"]
+    if B is None:                                        # first visit of the trading day: load automatically
+        status.info("⏳ Auto-loading Nifty 500 data (once per trading day, a few minutes)...")
+        path = ""
+        if up is not None:
+            pth = Path(tempfile.gettempdir()) / "nifty500_upload.csv"
+            pth.write_bytes(up.getvalue())
+            path = str(pth)
+        try:
+            ss["bundle"], ss["bundle_key"], ss["extra"] = auto_bundle(key, path), key, {}
+        except (SystemExit, Exception) as ex:
+            status.error(f"Auto-load failed: {getattr(ex, 'code', None) or ex}")
+            with tab1:
+                st.error("Nifty 500 data could not be loaded. Use the sidebar uploader or 'Force refresh now'.")
+            st.stop()
+        st.rerun()
+    status.success(f"✅ Data as of {B['asof'].date()} · refreshes automatically each trading day")
 
     # ---------------- sidebar: fundamentals + filters ----------------
-    table = build_table(B, ss["fund"], M)
     with st.sidebar:
         st.header("Fundamentals (C, A, I)")
         n_f = st.slider("Top leaders by RS to fetch", 10, 80, 40, 10)
@@ -599,8 +759,6 @@ def main():
     c[3].metric("Rankable stocks", len(B["snap"]))
     c[4].metric("As of", str(B["asof"].date()))
 
-    with tabP:
-        portfolio_tab(M, table)
     with tab1:
         st.subheader(f"{len(view)} stocks match")
         disp = display_frame(view)
@@ -662,9 +820,11 @@ def main():
         else:
             st.warning("Not in the rankable pool (too illiquid, too new, or flagged for data errors). "
                        "Chart, base analysis and report card still work.")
-        ohlc = get_ohlc(t)
+        ohlc = tx.get_ohlc(t)
         if ohlc is not None and len(ohlc) > 60:
-            st.plotly_chart(price_chart(t, e, ohlc, st.toggle("Show base / pivot overlay", True)), width="stretch")
+            ov = st.toggle("Show base / pivot overlay", True)
+            tx.chart_pro(ohlc, t.replace(".NS", ""), key=f"sd_{t}",
+                         extra=(lambda f: base_overlay(f, e, ohlc.index[-1])) if ov else None)
         else:
             st.warning("Could not download OHLC for the chart.")
         a, b_ = st.tabs(["Base analysis", "CANSLIM report card"])

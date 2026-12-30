@@ -557,6 +557,9 @@ def research_tab(selected=None):
         st.info("Enter an NSE symbol - or select a stock in the Screener tab first.")
         return
     tk = to_ticker(sym)
+    from terminal_extras import chart_pro, get_ohlc
+    with st.expander(f"📈 {sym.upper()} price chart", expanded=True):
+        chart_pro(get_ohlc(tk), sym.upper(), key="res_chart")
     a, b, c = st.tabs(["📑 Financial statements", "🏦 Institutional ownership", "📰 News"])
     with a:
         financials_view(tk)

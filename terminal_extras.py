@@ -98,6 +98,20 @@ HELP = {  # label prefix -> tooltip (applied automatically to every widget with 
  "Coupon": "Annual interest as % of face value.", "Face value": "Amount repaid at maturity.",
  "Yield (YTM)": "Yield to maturity: annual return if bought at this price and held to maturity.",
  "Years to maturity": "Time left until the bond repays face value.", "Search fund": "Type part of the scheme name; 'Direct - Growth' plans have the cleanest history.",
+ "Chart type": "Candlestick shows open/high/low/close per day; Line shows closing prices only.",
+ "Moving averages": "DMA = simple moving average of closing prices. 50/150/200-day are the classic trend lines: price above all three, with 50 > 150 > 200, is an uptrend.",
+ "Range": "How much history to display.",
+ "Breadth": "Share of Nifty 500 stocks above their moving average / near highs. Healthy rallies are broad.",
+ "Near 52w high": "Share of stocks within 2% of their 52-week high.",
+ "Advancers": "Stocks up vs down on the last session.",
+ "Companies": "Number of companies in the selected industry / filter.",
+ "Median PE": "Middle price-to-earnings multiple of the group: what the typical peer trades at.",
+ "Median ROE": "Middle return on equity of the group: how profitably the typical peer uses shareholder money.",
+ "Median 3M": "Middle 3-month price return of the group.",
+ "You pay today": "Discounted price for the maturity value you chose.",
+ "Profit at maturity": "Maturity value minus what you pay today.",
+ "Effective annual return": "Compounded annual return implied by the discount, usually slightly above the quoted yield.",
+ "Post-tax return": "Yield after tax at your slab (interest on T-bills and G-Secs is taxed at slab).",
  "Show Greeks": "Add Delta, Gamma, Theta, Vega (Black-Scholes, 7% rate, no dividends).",
 }
 _HK = sorted(HELP, key=len, reverse=True)
@@ -114,7 +128,7 @@ def patch_help():
     """Add a (?) tooltip to every metric / slider / checkbox / select ... whose label is in HELP."""
     if getattr(DeltaGenerator, "_help_patched", False):
         return
-    for name in ("metric", "slider", "checkbox", "multiselect", "selectbox", "number_input", "text_input", "toggle", "radio"):
+    for name in ("metric", "slider", "checkbox", "multiselect", "selectbox", "number_input", "text_input", "toggle", "radio", "segmented_control"):
         orig = getattr(DeltaGenerator, name)
 
         def w(self, *a, _o=orig, **k):
@@ -320,6 +334,58 @@ def buildup(chg, doi):
     return "Short covering" if chg >= 0 else "Long unwinding"
 
 
+# ============================== shared price chart (candlestick / line + DMAs) ==============================
+RANGES = {"3M": 63, "6M": 126, "1Y": 252, "2Y": 504, "Max": 10 ** 6}
+DMA_COL = {10: "#90caf9", 20: "#80cbc4", 50: "#ffb74d", 100: "#f06292", 150: "#64b5f6", 200: "#ba68c8"}
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def get_ohlc(ticker, period="3y"):
+    import yfinance as yf
+    d = yf.Ticker(ticker).history(period=period, auto_adjust=True)
+    if d is None or d.empty:
+        return None
+    d.index = pd.to_datetime(d.index).tz_localize(None).normalize()
+    return d[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
+
+
+def build_price_fig(df, kind, dmas, days, title="", extra=None):
+    from plotly.subplots import make_subplots
+    d = df.copy()
+    for n in dmas:
+        d[f"SMA{n}"] = d["Close"].rolling(n).mean()      # computed on full history, then sliced
+    d = d.iloc[-days:]
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.76, 0.24], vertical_spacing=0.03)
+    if kind == "Candlestick":
+        fig.add_trace(go.Candlestick(x=d.index, open=d["Open"], high=d["High"], low=d["Low"], close=d["Close"], name=title or "Price",
+                                     increasing_line_color="#26a69a", decreasing_line_color="#ef5350"), 1, 1)
+    else:
+        fig.add_trace(go.Scatter(x=d.index, y=d["Close"], name=title or "Close", line=dict(color="#26a69a", width=2)), 1, 1)
+    for n in dmas:
+        fig.add_trace(go.Scatter(x=d.index, y=d[f"SMA{n}"], name=f"{n}DMA", line=dict(width=1.3, color=DMA_COL.get(n))), 1, 1)
+    if d["Volume"].fillna(0).sum() > 0:
+        fig.add_trace(go.Bar(x=d.index, y=d["Volume"], showlegend=False,
+                             marker_color=np.where(d["Close"] >= d["Open"], "#26a69a", "#ef5350")), 2, 1)
+    if extra:
+        extra(fig)
+    fig.update_layout(template="plotly_dark+cool", height=620, xaxis_rangeslider_visible=False,
+                      margin=dict(l=10, r=10, t=30, b=10), legend=dict(orientation="h", y=1.05), hovermode="x unified")
+    fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
+    return fig
+
+
+def chart_pro(df, title, key, extra=None, kind="Candlestick", rng="1Y"):
+    """Chart with a candlestick/line switch, selectable DMAs and range. Use anywhere a price chart is shown."""
+    if df is None or len(df) < 30:
+        st.warning(f"No price history for {title}.")
+        return
+    c1, c2, c3 = st.columns([1.3, 3, 1.2])
+    k = c1.segmented_control("Chart type", ["Candlestick", "Line"], default=kind, key=f"{key}_k") or kind
+    dm = c2.multiselect("Moving averages (DMA)", list(DMA_COL), default=[50, 150, 200], key=f"{key}_d")
+    r = c3.selectbox("Range", list(RANGES), index=list(RANGES).index(rng), key=f"{key}_r")
+    st.plotly_chart(build_price_fig(df, k, dm, RANGES[r], title, extra), width="stretch", key=f"{key}_fig")
+
+
 # ============================== charts ==============================
 def _lay(f, h=340):
     f.update_layout(template="plotly_dark+cool", height=h, margin=dict(l=10, r=10, t=50, b=10), legend_title="")
@@ -463,6 +529,9 @@ def terminal_tab(selected=None):
                  "PC for Indian F&O, or try a US ticker like AAPL (Yahoo). Details: " + "; ".join(errs))
         return
     spot = chain["spot"]
+    idx_map = {"NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK"}
+    with st.expander(f"📈 {sym} chart"):
+        chart_pro(get_ohlc(sym if chain["src"] == "Yahoo" else idx_map.get(sym, sym + ".NS")), sym, key="fo_chart")
     expiry = c2.selectbox("Expiry", chain["expiries"], key="fo_exp")
     w = wide(chain["df"], expiry)
     if w.empty:
